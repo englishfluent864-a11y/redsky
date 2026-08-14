@@ -13,12 +13,13 @@ TMP              = Path("/tmp/redsky")
 LOVESONGS_FOLDER = "1Vc4pJiAz91jDgtQK3sBl8ZjEy7V5KtMo"
 REDSKYIMG_FOLDER = "1wJZrjjx8z8f4dQOfUbhFPTfOJ9OwqQjl"
 SUB_FOLDER       = "1mpk5rcZRtVcjrKwrsrSIyfu6TzDWZiTl"
-DURATION         = random.randint(18000, 36000)
+DURATION         = random.randint(3600, 10800)  # 1h to 3h -- comfortably inside GitHub's 6h job cap
+FPS              = 24
 
-# Always produce a file between 1.0 GB and 1.99 GB
+# Always produce a file between 1.0 GB and 1.9 GB
 MIN_SIZE_BYTES    = 1_000_000_000
-MAX_SIZE_BYTES    = int(1.99 * 1024 ** 3)
-TARGET_SIZE_BYTES = random.randint(MIN_SIZE_BYTES, int(1.85 * 1024 ** 3))
+MAX_SIZE_BYTES    = int(1.9 * 1024 ** 3)
+TARGET_SIZE_BYTES = random.randint(MIN_SIZE_BYTES, int(1.8 * 1024 ** 3))
 VIDEO_KBPS        = int((TARGET_SIZE_BYTES * 8) / DURATION / 1000)
 AUDIO_BITRATE_K   = 128
 
@@ -27,6 +28,26 @@ SUB_INTERVAL = random.randint(360, 840)
 SUB_DURATION = random.randint(3, 4)
 SUB_POSITION = random.choice(["left", "right"])
 SUB_X        = "30" if SUB_POSITION == "left" else "W-w-30"
+# Clean-key tuning for a flat green source clip, plus a despill pass to pull
+# any residual green fringe off the edges without eating into the subject.
+SUB_CHROMA_SIMILARITY = "0.16"
+SUB_CHROMA_BLEND      = "0.12"
+SUB_DESPILL_MIX       = "0.35"
+SUB_DESPILL_EXPAND    = "0.12"
+# Sub clip audio (only used if it actually has an audio track -- detected
+# below). Kept quiet and ducked under the music, only heard during the
+# seconds it's actually on screen.
+SUB_AUDIO_VOLUME = 0.05
+
+# Background zoom: this channel had no zoom motion before -- this adds one.
+# Cycle length (one full zoom-in + zoom-out) is picked randomly per render
+# from a slower, more cinematic set than the other channel, to fit a
+# love-songs/sunset mood rather than a punchy one. Zoom range is a touch
+# gentler too (1.0-1.13 vs 1.0-1.15 elsewhere).
+ZOOM_MIN = 1.0
+ZOOM_MAX = 1.13
+ZOOM_PERIOD_OPTIONS = [9.0, 13.0, 18.0, 24.0, 30.0, 36.0]
+ZOOM_PERIOD_SECONDS = random.choice(ZOOM_PERIOD_OPTIONS)
 
 TARGET_IMAGE_NAME = os.environ.get("TARGET_IMAGE_NAME")
 if not TARGET_IMAGE_NAME:
@@ -62,12 +83,31 @@ if not subs:
 sub_path    = subs[0]
 output_path = TMP / f"OUT_{image_path.stem}.mp4"
 
+
+def has_audio_stream(path) -> bool:
+    """True if the file has at least one audio stream."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a",
+            "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
+        ])
+        return bool(out.strip())
+    except Exception as e:
+        print(f"[WARN] audio-stream probe failed for {path}: {e} -- assuming no audio")
+        return False
+
+
+sub_has_audio = has_audio_stream(sub_path)
+
 print(f"\n>>> IMAGE        : {image_path.name}")
 print(f">>> DURATION     : {DURATION}s ({DURATION//3600}h {(DURATION%3600)//60}m)")
 print(f">>> TARGET SIZE  : {TARGET_SIZE_BYTES / 1e9:.2f} GB")
 print(f">>> VIDEO BITRATE: {VIDEO_KBPS}k")
+print(f">>> ZOOM         : {ZOOM_MIN}-{ZOOM_MAX}, {ZOOM_PERIOD_SECONDS/2:.0f}s in / {ZOOM_PERIOD_SECONDS/2:.0f}s out "
+      f"(picked from {ZOOM_PERIOD_OPTIONS}), looping")
 print(f">>> SUB INTERVAL : every {SUB_INTERVAL}s ({SUB_INTERVAL//60}m {SUB_INTERVAL%60}s), visible {SUB_DURATION}s")
-print(f">>> SUB POSITION : bottom-{SUB_POSITION} (x={SUB_X})\n")
+print(f">>> SUB POSITION : bottom-{SUB_POSITION} (x={SUB_X})")
+print(f">>> SUB AUDIO    : {'yes, at 5% during showings' if sub_has_audio else 'no audio track detected -- silent'}\n")
 
 # ── Try to get Drive file ID for image preview ────────────────────────────────
 try:
@@ -108,12 +148,49 @@ with open(concat_path, "w") as f:
             f.write(f"file '{s}'\n")
 
 # ── Filter graph ──────────────────────────────────────────────────────────────
-filter_complex = (
+# Background now gets the same continuous oscillating zoom as the other
+# channel (previously this was a flat static loop with no motion at all).
+zoom_frames = DURATION * FPS
+period_frames = ZOOM_PERIOD_SECONDS * FPS
+amp = (ZOOM_MAX - ZOOM_MIN) / 2
+mid = ZOOM_MIN + amp
+zoom_expr = f"{mid}+{amp}*sin(2*PI*on/{period_frames})"
+
+bg_filter = (
+    f"[0:v]scale=2560:1440:force_original_aspect_ratio=increase,"
+    f"crop=2560:1440,"
+    f"zoompan=z='{zoom_expr}':"
+    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+    f"d={zoom_frames}:s=1920x1080:fps={FPS},"
+    f"format=yuv420p[bg]"
+)
+
+sub_enable_expr = f"lt(mod(t,{SUB_INTERVAL}),{SUB_DURATION})"
+
+sub_filter = (
     f"[1:v]scale=220:-1,"
-    f"chromakey=0x00ff00:0.3:0.1[sub];"
-    f"[0:v][sub]overlay={SUB_X}:H-h-30:enable='lt(mod(t,{SUB_INTERVAL}),{SUB_DURATION})',"
+    f"chromakey=0x00ff00:{SUB_CHROMA_SIMILARITY}:{SUB_CHROMA_BLEND},"
+    f"despill=type=green:mix={SUB_DESPILL_MIX}:expand={SUB_DESPILL_EXPAND}[sub]"
+)
+
+overlay_filter = (
+    f"[bg][sub]overlay={SUB_X}:H-h-30:enable='{sub_enable_expr}',"
     f"format=yuv420p[outv]"
 )
+
+filter_complex = ";".join([bg_filter, sub_filter, overlay_filter])
+
+# Audio: music track (input 2) is always the base. If the sub clip (input 1)
+# has its own audio, duck it to SUB_AUDIO_VOLUME and only let it through
+# during the same seconds the popup is visible, then mix under the music.
+if sub_has_audio:
+    filter_complex += (
+        f";[1:a]volume={SUB_AUDIO_VOLUME}:enable='{sub_enable_expr}'[subaud]"
+        f";[2:a][subaud]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+    )
+    audio_map = ["-map", "[aout]"]
+else:
+    audio_map = ["-map", "2:a"]
 
 # ── FFmpeg command ────────────────────────────────────────────────────────────
 cmd = [
@@ -124,10 +201,10 @@ cmd = [
     "-t", str(DURATION),
     "-filter_complex", filter_complex,
     "-map", "[outv]",
-    "-map", "2:a",
+    *audio_map,
     "-c:v", "libx264", "-preset", "ultrafast",
     "-b:v", f"{VIDEO_KBPS}k", "-maxrate", f"{VIDEO_KBPS}k", "-bufsize", f"{VIDEO_KBPS * 2}k",
-    "-profile:v", "high", "-level", "4.1", "-r", "24", "-g", "48",
+    "-profile:v", "high", "-level", "4.1", "-r", str(FPS), "-g", str(FPS * 2),
     "-c:a", "aac", "-b:a", f"{AUDIO_BITRATE_K}k", "-ar", "44100",
     "-movflags", "+faststart",
     "-shortest",
@@ -150,7 +227,7 @@ def size_watcher():
             gb   = size / (1024 * 1024 * 1024)
             print(f"[SIZE] {output_path.name} → {mb:.1f} MB ({gb:.3f} GB)", flush=True)
             if size >= MAX_SIZE_BYTES:
-                print(f"[SIZE] ⚠️  Hit 1.99 GB cap — stopping FFmpeg cleanly.", flush=True)
+                print(f"[SIZE] ⚠️  Hit 1.9 GB cap — stopping FFmpeg cleanly.", flush=True)
                 stopped_by_watcher = True
                 proc.terminate()
                 break
@@ -166,7 +243,7 @@ if proc.returncode not in (0, -15):
 final_size    = output_path.stat().st_size
 final_size_mb = final_size / (1024 * 1024)
 final_size_gb = final_size / (1024 * 1024 * 1024)
-stop_reason   = "capped at 1.99 GB by size watcher" if stopped_by_watcher else "duration reached"
+stop_reason   = "capped at 1.9 GB by size watcher" if stopped_by_watcher else "duration reached"
 
 if final_size < MIN_SIZE_BYTES:
     print(f"[WARN] Output is only {final_size_gb:.3f} GB — below the 1 GB minimum target.")
@@ -174,6 +251,7 @@ if final_size < MIN_SIZE_BYTES:
 print(f"\nDONE — {output_path}")
 print(f"Stop reason  : {stop_reason}")
 print(f"Bitrate used : {VIDEO_KBPS}k")
+print(f"Zoom period  : {ZOOM_PERIOD_SECONDS}s")
 print(f"Sub interval : {SUB_INTERVAL}s, visible {SUB_DURATION}s, position: bottom-{SUB_POSITION}")
 print(f"Size         : {final_size_mb:.1f} MB ({final_size_gb:.3f} GB)")
 print(f"Image        : {image_path.name}")
@@ -187,4 +265,3 @@ if github_output:
         f.write(f"duration_seconds={DURATION}\n")
         f.write(f"final_size_mb={final_size_mb:.1f}\n")
         f.write(f"video_kbps={VIDEO_KBPS}\n")
-        
