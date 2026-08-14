@@ -48,6 +48,13 @@ jobs:
           for p in all_images:
               print(f'  - {p.name}')
 
+          # NOTE: this always uses every image currently in the folder, whatever
+          # the count -- nothing artificially limits it. GitHub itself hard-caps
+          # a matrix at 256 combinations per run; if this folder ever holds more
+          # than that, the run will fail at matrix-expansion time rather than
+          # silently truncating (unlike the sibling Machiavelli pipeline, which
+          # pre-caps + warns). Flagging this, not changing it -- ask if you want
+          # the same pre-cap/warning added here too.
           matrix = {'include': [{'image_name': p.name} for p in all_images]}
           has_work = 'true' if all_images else 'false'
 
